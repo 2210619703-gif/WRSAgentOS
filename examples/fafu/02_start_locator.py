@@ -1,12 +1,10 @@
-"""YOLO-World 定位，词表来自 classes.toml；替代 grasping/02，两者不要同时运行。"""
+"""用 COCO 检测权重定位。类别名是 yolo26n 自带的，不要同时开另一个 yolo 节点。"""
 
 import asyncio
-import json
-from importlib.resources import files
+import hashlib
 from pathlib import Path
 
 from examples._session import use_local_token
-from wrs_agent.nodes.fafu.collision import load_catalog
 from wrs_agent.nodes.serve import serve_node
 from wrs_agent.nodes.vision import YoloNode
 
@@ -14,26 +12,26 @@ ROOT = Path(__file__).resolve().parents[2]
 ENDPOINT = "tcp/127.0.0.1:7451"
 ENV_ID = "voice-goal"
 SESSION = "voice"
-WEIGHTS = ROOT / ".local/models/yolo/yolov8m-worldv2.pt"
-CLIP_WEIGHTS = ROOT / ".local/models/fastsam/ViT-B-32.pt"
+WEIGHTS = ROOT / ".local/models/yolo/yolo26n.pt"
+SHA256 = "9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef"
 DEVICE = "0"
 CONFIDENCE = .35
-ASSET = json.loads(files("wrs_agent.nodes.vision").joinpath("assets.json").read_text("utf-8"))
 
 
 async def main():
-    for path in (WEIGHTS, CLIP_WEIGHTS):
-        if not path.is_file():
-            raise SystemExit(f"找不到本地权重：{path}。准备方法见 examples/grasping/README.md。")
-    vocabulary = load_catalog().vocabulary
-    print(f"检测词表：{', '.join(vocabulary)}", flush=True)
+    if not WEIGHTS.is_file():
+        raise SystemExit(f"找不到本地权重：{WEIGHTS}")
+    digest = hashlib.file_digest(WEIGHTS.open("rb"), "sha256").hexdigest()
+    if digest != SHA256:
+        raise SystemExit(f"yolo26n.pt 校验不符：{digest}")
     use_local_token(SESSION)
+    print(f"检测权重：{WEIGHTS.name}（COCO，水杯类别名 cup）", flush=True)
     await serve_node(
         YoloNode, node_id="yolo", endpoint=ENDPOINT, env_id=ENV_ID,
-        options={"weights": WEIGHTS, "weights_sha256": ASSET["sha256"],
-                 "clip_weights": CLIP_WEIGHTS, "device": DEVICE,
-                 "camera": "camera", "confidence": CONFIDENCE, "vocabulary": vocabulary},
+        options={"weights": WEIGHTS, "weights_sha256": SHA256, "device": DEVICE,
+                 "camera": "camera", "confidence": CONFIDENCE},
     )
+
 
 if __name__ == "__main__":
     try:

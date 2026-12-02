@@ -1,4 +1,5 @@
 .local/
+wrs-competition/
 .venv*/
 __pycache__/
 *.py[cod]

@@ -1,23 +1,51 @@
-# 实机识别类别。单位米，盒子以物体中心为原点，摆正后 x / y 为水平、z 竖直。
+# 实机识别类别。单位米。
 #
-# 识别给位置，这里给大小：YOLO 只有像素框，深度只看得见朝向相机的一面，
-# 规划避障和倒入需要整只物体的体积，所以按类别写固定尺寸。
-# 尺寸来源：wrs_agent/assets/kitchen/collision.toml 里由 STL 包围盒量得的同名厨具。
-# 实物和模型不一样时，用尺子量实物后改这里，不要按识别框估。
+# 抓取姿态来自 GraspNet。观察到的物体体积来自这次检测框里的深度点，不读 size。
+# size 仍要填三个正数：没有实测点云时作后备，并用来检查容器壁厚是否放得下。
 #
-# 每一类：
-#   prompt   YOLO-World 的英文名。连续检测和 locate_object 都用它，要与 target 完全一致
+# 每一类仍由这里决定能不能进场景：
+#   prompt   必须和 yolo26n 的类别名一致。不在表里的检测不会变成物体
 #   name     给大模型和看板看的中文名
 #   kind     vessel = 有开口能装东西（seat_in / pour 的目标）；solid = 实心或托架
-#   size     外形 [x, y, z]
-#   wall / floor  vessel 的壁厚和底厚
+#   wall / floor  vessel 的壁厚和底厚，碰撞用
 #   graspable     false 时不允许 pick（锅、灶台这类只当障碍和目标）
 #   rgb      看板 3D 画面里的颜色
 
 [table]
-# 桌面不靠识别：每次 observe 从点云里找最低的大平面，找不到用 real.toml 的 table.z。
+# 桌面不靠识别：每次 observe 从点云里找最大的近水平平面，高度和前后左右都按它量。
+# 这次运行看到过的桌面会累加。还没观察时用基座平面和这里的 size；第三个数始终是板厚。
 size = [1.2, 1.0, 0.04]
 rgb = [0.75, 0.72, 0.65]
+
+[classes.cup]
+prompt = "cup"
+name = "水杯"
+kind = "vessel"
+# 尺寸是常见直筒杯的近似值，量过实物后再改。
+size = [0.080, 0.080, 0.100]
+wall = 0.003
+floor = 0.004
+graspable = true
+rgb = [0.75, 0.85, 0.95]
+
+[classes.bottle]
+prompt = "bottle"
+name = "瓶子"
+kind = "vessel"
+size = [0.070, 0.070, 0.240]
+wall = 0.003
+floor = 0.004
+graspable = true
+rgb = [0.45, 0.70, 0.85]
+
+[classes.orange]
+prompt = "orange"
+name = "橙子"
+kind = "solid"
+# 常见橙子的近似尺寸，没有用尺子量。量过实物后再改。
+size = [0.080, 0.080, 0.090]
+graspable = true
+rgb = [0.95, 0.55, 0.10]
 
 [classes.bowl]
 prompt = "bowl"
@@ -49,16 +77,6 @@ floor = 0.006
 graspable = true
 rgb = [0.95, 0.95, 0.95]
 
-[classes.cup]
-prompt = "cup"
-name = "量杯"
-kind = "vessel"
-size = [0.110, 0.082, 0.108]
-wall = 0.004
-floor = 0.004
-graspable = true
-rgb = [0.80, 0.88, 0.95]
-
 [classes.strainer]
 prompt = "strainer"
 name = "漏勺"
@@ -79,7 +97,8 @@ graspable = false
 rgb = [0.20, 0.20, 0.20]
 
 [classes.noodles]
-prompt = "noodles"
+# 自训 best.pt 里这一类叫 food。yolo26n 没有这个名字，换官方权重后不会被检出。
+prompt = "food"
 name = "面条"
 kind = "solid"
 # 放在容器里时是散装内容物，只能随容器一起倒，不能单独 pick。

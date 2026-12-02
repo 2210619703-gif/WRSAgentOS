@@ -458,10 +458,9 @@ function renderViewer(data) {
   }[v.state] || v.detail || "";
   const frame = $("sceneFrame");
   if (monitorOpen && v.state !== "starting" && v.state !== "failed" && frame.dataset.loaded !== url) {
-    // A new page has no camera panel until it says so.
-    $("cameraToggle").hidden = true;
     frame.src = url;
     frame.dataset.loaded = url;
+    sendCamera();
   }
 }
 

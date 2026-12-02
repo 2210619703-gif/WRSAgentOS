@@ -41,7 +41,7 @@ class VisualPickArgs(Boundary):
 OBSERVE = Skill(
     name="observe", arguments=Empty, resources=("arm",), timeout=MOTION_TIMEOUT,
     verification="world_rebuilt_from_detection",
-    description="Turn the wrist camera toward the table, detect objects and rebuild the "
+    description="Move to the taught observe joint pose, then detect objects and rebuild the "
                 "world snapshot from depth. Run it before anything else, and again before "
                 "the perception steps of each pick, since the camera rides on the arm",
     instructions="Object ids, sizes and relations in the snapshot come only from this "
@@ -55,10 +55,15 @@ PICK = Skill(
     verification="gripper_force_and_joint_readback",
     preconditions=("empty_gripper", "object_visible", "fresh_grasp_candidates"),
     description="Grasp an observed object with a GraspNet candidate and lift it",
-    instructions="Every pick is five steps in one task: observe; locate_object with the "
+    instructions="When the user first asks to grasp or pick, the plan is only observe, "
+                 "so the arm reaches the taught observe pose before any confirmation. "
+                 "After a later explicit confirmation, every pick is five steps in "
+                 "one task: observe; locate_object with the "
                  "target and selection written in that object's label; segment_region bound "
                  "to the location_id; infer_grasps bound to the segment_id; then pick with "
-                 "object set to the snapshot id and candidate_set_id bound to infer_grasps. "
+                 "object set to the class prompt or Chinese name when only one object of that "
+                 "class is present, otherwise the snapshot id, and candidate_set_id bound to "
+                 "infer_grasps. "
                  "A loose piece inside a container is not picked; pick the container and pour. "
                  "When the label says the object cannot be located alone, ask the user.",
 )
@@ -88,6 +93,13 @@ class RealSkills:
         self.node, self.call, self.planner, self.arm = node, call, planner, arm
         self.state, self.config = state, config
         self.still_since_ns = time.time_ns()
+        self.chosen = None
+
+    async def chosen_grasp(self, payload):
+        """The candidate the last pick planned with, for viewers of that grasp set."""
+        if self.chosen is None:
+            raise AgentError("grasp_not_available")
+        return dict(self.chosen)
 
     def bound(self):
         handlers = {"observe": self.observe, "pick": self.pick}
@@ -181,12 +193,8 @@ class RealSkills:
             await asyncio.sleep(0.1)
         raise SkillFailure("perception_unavailable")
 
-    async def observe(self, state, args, stop, progress):
-        await self._sync()
-        await self.call(self.planner.plan_look)
-        if not await self._run(stop, lambda value: progress(value * 0.8)):
-            return False
-        await asyncio.sleep(float(self.config["observe"]["settle_s"]))
+    async def _capture_still(self):
+        """One detection and its cloud while the arm is not moving."""
         still = time.time_ns()
         before = np.asarray(await asyncio.to_thread(self.arm.joints))
         try:
@@ -196,6 +204,10 @@ class RealSkills:
         after = np.asarray(await asyncio.to_thread(self.arm.joints))
         if float(np.max(np.abs(after - before))) > 0.01:
             raise SkillFailure("arm_moved_during_observe")
+        self.still_since_ns = still
+        return result, points, captured
+
+    async def _publish_seen(self, state, result, points, captured):
         if self.planner.motion.held is None:
             # Holding something: keep the world, the hand would hide part of it.
             objects = await self.call(self.planner.perceive, result.items, points, captured)
@@ -203,8 +215,41 @@ class RealSkills:
             state.facts["detections"] = len(result.items)
             state.facts["objects"] = len(objects) - 1
         await self.call(publish_kitchen, self.planner.motion, state)
+
+    async def observe(self, state, args, stop, progress):
+        await self._sync()
+        # Always go to the taught joint pose first. A detection in the current view
+        # does not skip the move.
+        await self.call(self.planner.plan_observe)
+        if not await self._run(stop, lambda value: progress(value * 0.8)):
+            return False
+        await asyncio.sleep(float(self.config["observe"]["settle_s"]))
+        began = time.monotonic()
+        result, points, captured = await self._capture_still()
+        print(f"[observe] 取图等待 {time.monotonic() - began:.1f} s", flush=True)
+        await self._publish_seen(state, result, points, captured)
         progress(1.0)
         return True
+
+    def _resolve_object(self, requested):
+        """Accept the scene id, the class prompt, or the Chinese name when only one matches."""
+        objects = self.planner.objects
+        if requested in objects and requested != "table":
+            return requested
+        text = requested.strip().casefold()
+        matches = []
+        for name, key in self.planner.classes.items():
+            if key == "table":
+                continue
+            entry = self.planner.catalog.classes[key]
+            labels = {name.casefold(), key.casefold(), entry.prompt.casefold(), entry.name.casefold()}
+            if text in labels:
+                matches.append(name)
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise SkillFailure(f"{requested}_ambiguous")
+        raise SkillFailure(f"{requested}_not_in_scene")
 
     async def pick(self, state, args, stop, progress):
         request = self.node.executor.active_request()
@@ -212,8 +257,7 @@ class RealSkills:
         await self._sync()
         if self.planner.motion.held is not None:
             raise SkillFailure("gripper_already_holding")
-        if args.object not in self.planner.objects or args.object == "table":
-            raise SkillFailure(f"{args.object}_not_in_scene")
+        name = self._resolve_object(args.object)
         try:
             await self.node.discover().refresh([grasp_node])
             data, age = await read_grasps(self.node.connect(grasp_node), args.candidate_set_id,
@@ -228,14 +272,17 @@ class RealSkills:
         world_from_cam = await self.call(self.planner.world_from_cam)
         seen = await self.call(self.planner.segment_object, data.segment.arrays["points"],
                                data.segment.mask, world_from_cam)
-        if seen != args.object:
+        if seen != name:
             raise SkillFailure("grasp_target_mismatch")
-        entry = self.planner.catalog.classes[self.planner.classes[args.object]]
+        entry = self.planner.catalog.classes[self.planner.classes[name]]
         if not entry.graspable:
             raise SkillFailure("object_not_graspable")
-        if args.object in self.planner.motion.carriers and not entry.vessel:
+        if name in self.planner.motion.carriers and not entry.vessel:
             raise SkillFailure("contents_move_with_container")
         candidates = sorted(data.info.candidates, key=lambda c: -c.score)
-        await self.call(self.planner.plan_pick, args.object, candidates, world_from_cam)
+        await self.call(self.planner.plan_pick, name, candidates, world_from_cam)
+        label, candidate = self.planner.chosen
+        self.chosen = {"candidate_set_id": args.candidate_set_id, "task_id": request.task_id,
+                       "label": label, "candidate": candidate.model_dump()}
         await asyncio.to_thread(self.arm.open)
         return await self._run(stop, progress)

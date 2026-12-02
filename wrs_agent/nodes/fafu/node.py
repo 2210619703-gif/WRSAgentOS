@@ -61,7 +61,7 @@ class FafuNode(Node):
         state.objects = {name: data.model_copy(deep=True) for name, data in planner.objects.items()}
         base = planner.model.base_pos
         state.facts.update(
-            robot_model="fafu_baseV1", calibration="fafu-handeye-link6",
+            robot_model="fafu_robot_V2", calibration="fafu-handeye-link6",
             robot_base_x=base[0], robot_base_y=base[1], robot_base_z=base[2],
             physics_enabled=False, collision_checked=True, hardware=options.execute,
             world_source="perception", detections=0, objects=0,
@@ -81,3 +81,4 @@ class FafuNode(Node):
                 },
             },
         ))
+        self.transport.register_handler("request/pick/chosen", skills.chosen_grasp)

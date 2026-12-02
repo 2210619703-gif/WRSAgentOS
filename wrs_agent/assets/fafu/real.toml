@@ -1,48 +1,79 @@
 # FAFU 实机结点的参数。关节角是弧度，长度是米，世界系与 profile.toml 相同
-# （机械臂基座在 base_pos，Z 朝上）。这里没有示教位，只有安全参数和观察方式。
+# （机械臂基座在 base_pos，Z 朝上）。观察位是 [poses].observe 里的六个关节角。
 
 [arm]
 # 串口；"auto" 用 fafu_arm_sdk/fafu_robot_python/robot.cfg 里的设置。
 serial_port = "auto"
 # 关节速度百分比（100 = π rad/s）。首次上电保持低速。
 speed = 5
-# 下发时相邻两个关节点最多差多少度；规划出的路径会按它加密。
+# 规划路径先按这个角度加密，再打包成关节数组交给 servo_j。
 path_step_deg = 1.5
-# 一段下发多少个点。段与段之间检查停止，停止在段边界生效。
+# 只用于 dry-run 的停止检查。实机不再分段，整段数组连续发送。
 chunk = 60
 # 规划用的关节范围 = URDF 与 robot.cfg 的交集，再每边收这么多度。
 # J2、J3 的下限就是收拢位 0，收得太多 home 会落在范围外，被夹到范围边上。
 joint_margin_deg = 0.5
 # 执行完读回关节，和规划终点差超过这个弧度就判为未到位。
 arrive_tolerance = 0.04
+# 重力下垂补偿：停稳后还差多少，就把指令多给多少，最多补 sag_corrections 次，
+# 直到每个关节差在 sag_settle_deg 以内。补偿量沿用到下一段，每关节不超过 sag_max_deg。
+# 打开或关闭后，观察位的相机姿态会变，要重新跑 06_level_table --write。
+sag_compensation = true
+sag_settle_deg = 0.5
+sag_max_deg = 6.0
+sag_corrections = 4
 # 断开时关节："hold" 顶住 / "brake" 阻尼 / "stop" 松开（会下坠）。
 release_on_close = "hold"
 
 [gripper]
-open_m = 0.055
+open_m = 0.085
+# 7 号电机在张开位置被写成 0° 后，全合还要沿关闭方向再转约 120°。
+# 到不了这个角度时，下面的力矩阈值会在指尖碰上时停住。
+close_deg = -120.0
 # 合爪按力矩停：force 是停止阈值，effort 是力矩上限（robot.cfg 原始单位）。
 force = 160
 effort = 220
 
+[grasp]
+# GraspNet 的 translation 落在相机看到的表面上，夹爪只会夹住物体前缘。
+# 规划前把每个候选的 translation 沿接近方向往物体里平移这么多米；橙子这类圆物体约取半径。
+# 会让手碰到桌面的候选会被规划剔除。
+translation_shift_m = 0
+# 规划按 GraspNet 分数 + 下面的偏好从高到低试前 8 个（GraspNet 分数多在 0.4–0.7）。
+# 接近方向越朝下，加 prefer_top_down × 朝下程度（竖直向下满分）。
+prefer_top_down = 0.2
+# 两指开合方向越水平（左右夹），加 prefer_flat_jaw × 水平程度（上下夹为 0）。
+prefer_flat_jaw = 0.2
+# 开口超过 wide_from_m 开始扣分，到 wide_from_m + 15 mm 扣满 wide_penalty。夹爪最大约 85 mm。
+wide_from_m = 0.07
+wide_penalty = 0.3
+# 前伸候选：不靠 GraspNet，沿基座→物体中心的水平方向直接往前伸，两指左右夹，
+# 每个下倾角一个，和 GraspNet 候选一起排序。设成 [] 就关掉。
+forward_pitches_deg = [0, 15, 30]
+# 前伸候选的分数（参与上面的偏好排序）；比 GraspNet 常见分数高，就会先试。
+forward_score = 0.6
+# 指尖越过物体中心多少米；0 = 指尖停在中心，负数 = 停在中心之前。
+forward_reach_m = 0.0
+
 [poses]
-# move_named_pose 只认这里的名字。home 是上电时的收拢位（各关节约 0）。
+# 关节角单位是弧度。home 是上电时的收拢位。
+# observe 是观察位：每次观察都先走到这里再取图。
 home = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+# 重新示教的观察位，单位弧度。
+observe = [-0.020106, 0.831894, 0.852000, -0.642142, -0.038327, 0.049009]
 
 [observe]
-# observe 不用示教位：按手眼矩阵用 IK 算一个让相机看向 target 的关节角。
-# target 是桌面上要看的点（世界 xy），height 是相机光心离桌面多高。
+# target、height 不再决定观察位，只给桌面参考点。观察位用上面的关节角。
+# target 是桌面上的参考点（世界 xy），height 是原先相机光心离桌面的高度。
 # 竖直向下抓取的可达区大约是世界 x 0.05–0.30 m（z 0.08 处），物体放在这附近。
+# 0.40 m 时腕部要抬到相机上方，十六个俯仰/转角都没有落在限位内的逆解。
 target = [0.22, 0.0]
-height = 0.40
+height = 0.28
 # 依次尝试的相机俯仰（0 = 正下方）和绕竖直轴的转角，取第一个能到且不碰撞的。
 tilts_deg = [0, 15, 30, 45]
 yaws_deg = [0, 180, 90, -90]
 # 到位后等多久再取图，避免运动模糊和臂还在晃。
 settle_s = 0.8
-
-[table]
-# 点云找不到桌面时用这个高度（桌面顶面的世界 z）。
-z = 0.0
 
 [perception]
 camera = "camera"

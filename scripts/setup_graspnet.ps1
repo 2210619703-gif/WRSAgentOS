@@ -4,7 +4,7 @@ param([switch]$BuildExtensions)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 Set-Location $projectRoot
-$pythonExe = 'D:/code/venv312/.venv/Scripts/python.exe'
+$pythonExe = 'F:\Python312\python.exe'
 $uvExe = Join-Path $projectRoot '.local/tools/bin/uv.exe'
 if (-not (Test-Path -LiteralPath $uvExe)) { throw 'Run scripts/bootstrap.ps1 first.' }
 $previousEnvironment = $env:UV_PROJECT_ENVIRONMENT

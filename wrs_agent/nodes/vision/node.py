@@ -190,8 +190,13 @@ class YoloNode(Node):
             ), arrays)
             self.locations.put(data.info.location_id, owner, data, nbytes=data.nbytes,
                                observed_at=observed_at)
-        except (AgentError, ValueError, TimeoutError) as exc:
-            raise SkillFailure(str(exc)[:200]) from exc
+        except AgentError as exc:
+            raise SkillFailure(exc.error) from exc
+        except TimeoutError as exc:
+            # str(TimeoutError()) is empty; the reason would reach the user blank.
+            raise SkillFailure("request_timeout") from exc
+        except ValueError as exc:
+            raise SkillFailure(str(exc)[:200] or type(exc).__name__) from exc
         state.completed += 1
         return LocationOutput(location_id=data.info.location_id, observation_id=info.observation_id)
 

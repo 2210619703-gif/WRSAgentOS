@@ -26,6 +26,7 @@ class SceneView:
         self.dashboard, self.port = dashboard, port
         self.world = None
         self._thread = None
+        self.preview = None
 
     def _status(self, state, detail):
         self.dashboard.viewer = {"state": state, "detail": detail}
@@ -44,7 +45,8 @@ class SceneView:
         except Exception as exc:
             self._status("failed", f"WRS 画面不可用：{type(exc).__name__}: {exc}")
             return
-        hub = asyncio.create_task(serve_viewer_hub(self.port))
+        handler = await self._camera_preview()
+        hub = asyncio.create_task(serve_viewer_hub(self.port, http_handler=handler))
         try:
             for _ in range(50):
                 if hub.done() or _port_in_use(self.port):
@@ -78,7 +80,7 @@ class SceneView:
     def _build(self, wrs, snapshot):
         facts = {} if snapshot is None else dict(snapshot.data.facts)
         objects = {} if snapshot is None else snapshot.data.objects
-        fafu = facts.get("robot_model") == "fafu_baseV1"
+        fafu = facts.get("robot_model") == "fafu_robot_V2"
         kitchen = "skimmer" in objects and "pot" in objects
         if fafu and kitchen:
             camera = ((1.65, -1.85, 1.55), (0.3, 0.0, 0.23))
@@ -156,7 +158,22 @@ class SceneView:
         world.schedule_interval(update, 0.1)
         self.world = world
 
+    async def _camera_preview(self):
+        """Attach the camera panel to this page. A missing camera must not stop the 3D view."""
+        from wrs_agent.nodes.camera.preview import CameraPreview
+
+        info = self.dashboard.info
+        preview = CameraPreview(endpoint=info["endpoint"], env_id=info["env_id"])
+        try:
+            await asyncio.wait_for(preview.start(), timeout=3)
+        except Exception:
+            return None
+        self.preview = preview
+        return preview.http_response
+
     async def close(self):
+        if self.preview is not None:
+            await self.preview.close()
         if self.world is not None:
             self.world.close()
         if self._thread is not None:

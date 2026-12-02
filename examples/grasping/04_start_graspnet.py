@@ -16,7 +16,8 @@ ENV_ID = "voice-goal"
 SESSION = "voice"
 WEIGHTS = ROOT / ".local/models/graspnet/checkpoint-rs.tar"
 SOURCE = ROOT / ".local/src/graspnet-baseline"
-MAX_WIDTH_M = .05  # 夹爪最大开口（米）；不是机器人 TCP 或相机外参。
+MAX_WIDTH_M = 0.085  # 夹爪最大内开口（米）。超过的候选不执行。
+LIMIT_WIDTH = True  # 只保留开口不超过 MAX_WIDTH_M 的候选。
 ASSET = json.loads(files("wrs_agent.nodes.grasp").joinpath("assets.json").read_text("utf-8"))
 
 
@@ -44,7 +45,8 @@ async def main():
         GraspNetNode, node_id="graspnet", endpoint=ENDPOINT, env_id=ENV_ID,
         options={"weights": WEIGHTS, "weights_sha256": ASSET["sha256"],
                  "source": SOURCE, "source_revision": ASSET["source_revision"],
-                 "segmentation": "segmentation", "max_width_m": MAX_WIDTH_M},
+                 "segmentation": "segmentation", "max_width_m": MAX_WIDTH_M,
+                 "limit_width": LIMIT_WIDTH},
     )
 
 

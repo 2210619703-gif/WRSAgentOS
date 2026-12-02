@@ -19,7 +19,7 @@ def load_model(sdk_root=None, urdf_path=None):
         if sdk_root is not None
         else Path(__file__).parents[1] / "assets/fafu"
     )
-    path = (urdf_path or description / "urdf" / "fafu_baseV1.urdf").resolve()
+    path = (urdf_path or description / "urdf" / "fafu_robot_V2.urdf").resolve()
     if not path.is_file():
         raise FileNotFoundError(f"找不到 URDF：{path}；请用 --sdk-root 指定 FAFU 仓库。")
     xml = ET.parse(path).getroot()

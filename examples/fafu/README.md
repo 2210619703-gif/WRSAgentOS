@@ -33,7 +33,7 @@
 | `wrs_agent/nodes/fafu/collision.py` | `classes.toml` → 碰撞体（容器有内腔，可倒入/放入） |
 | `wrs_agent/nodes/fafu/arm.py` | `FafuArm`：SDK 封装（分段下发、段间可停、力控合爪、保持帧、手动拖动） |
 | `wrs_agent/nodes/fafu/handeye.py` | `handeye.json` 的读写和校验 |
-| `wrs_agent/nodes/fafu/calibrate.py` | 手眼标定（点云推到仿真臂和桌面上，同竞赛 `demo/hand_eye_calib.py`） |
+| `examples/fafu/01_calibrate_handeye.py` | 手眼标定（Panda 窗口，TCP→相机） |
 | `wrs_agent/assets/fafu/classes.toml` | 能识别的物体类别：检测词、尺寸、壁厚、能否抓 |
 | `wrs_agent/assets/fafu/real.toml` | 速度、夹爪、home、观察方式、感知阈值 |
 | `wrs_agent/assets/fafu/handeye.json` | 标定结果（运行 01 后生成） |
@@ -42,8 +42,9 @@
 | `examples/grasping/01、03、04` | 相机、FastSAM、GraspNet 节点（直接复用） |
 | `examples/grasping/07_live_grasps.py` | 实时查看 GraspNet 画面 |
 
-运动学用仓库里的 `wrs_agent/assets/fafu/urdf/fafu_baseV1.urdf`（与 SDK 的
-`fafu_follower.urdf` 关节原点、轴、限位一致）。世界系与 `profile.toml` 相同：
+运动学用仓库里的 `wrs_agent/assets/fafu/urdf/fafu_robot_V2.urdf`，由厂家原件
+`urdf/vendor/fafu_robot_V2_1.1.urdf` 生成：关节原点、轴、限位不变，网格换成 `meshes_v2/`
+（米制、各连杆自身坐标系），并在 link6 前 0.175 m 加了 `tool_link`（指尖点）。世界系与 `profile.toml` 相同：
 基座在 `[-0.125, 0, 0]`，Z 朝上，桌面 z = 0。
 
 旧的 `fafu_real/` 已删除（git 历史里可恢复）；其中训练过的检测权重 `best.pt`
@@ -115,12 +116,8 @@ F:\Python312\python.exe -X utf8 -m examples.fafu.00_start_router
 
 ## 4. 手眼标定（眼在手上）
 
-求的是 `T_link6_cam`：相机系的点 → link6 系。之后任意关节角下：
-`世界点 = FK(q) 的 link6 位姿 @ T_link6_cam @ 相机点`。
-
-做法同竞赛 `demo/hand_eye_calib.py`：页面里画仿真臂和桌面（z=0），实时点云按当前
-矩阵变到世界系叠上去，用键盘推到重合。没有 `handeye.json`（或里面是单位阵）时，
-用竞赛的 `handeye_eye_in_hand.json`（法兰→相机）换算到 link6 作初值。
+标定程序就是 `examples/fafu/01_calibrate_handeye.py`，写法对齐竞赛 `demo/hand_eye_calib.py`。
+它用竞赛 WRS 的 Panda 窗口画出仿真臂，求法兰→相机矩阵：`世界点 = 仿真法兰位姿 @ T_flange_cam @ 相机点`。键盘把点云推到和仿真臂重合。
 
 ### 4.1 步骤
 
@@ -131,22 +128,20 @@ F:\Python312\python.exe -X utf8 -m examples.fafu.00_start_router
    F:\Python312\python.exe -X utf8 -m examples.fafu.01_calibrate_handeye
    ```
 
-3. 电机会松开，**先用手托住**。浏览器打开 http://127.0.0.1:8003/ ，点一下页面再按键：
+3. 电机会松开，**先用手托住**。弹出 Panda 三维窗口，点一下窗口再按键：
 
    | 键 | 动作 |
    |---|---|
-   | `f` | 贴桌面：点云主平面摆平并压到 z=0 |
-   | `w` / `s`、`a` / `d`、`q` / `e` | 点云沿世界 ±X、±Y、±Z 平移 |
-   | `z` / `x`、`c` / `v`、`b` / `n` | 绕世界 X、Y、Z 转（相机位置不动） |
-   | `1` / `2` | 平移步长减半 / 加倍（默认 2 mm） |
-   | `3` / `4` | 旋转步长减半 / 加倍（默认 1°） |
+   | `f` | 把点云主平面贴到桌面 |
+   | `w` / `s`、`a` / `d`、`q` / `e` | 沿世界 ±X、±Y、±Z 平移 |
+   | `z` / `x`、`c` / `v`、`b` / `n` | 绕世界 X、Y、Z 旋转 |
    | `p` | 保存 |
    | `r` | 回到进入时的矩阵 |
-   | `8` | 打印当前关节角和相机世界坐标 |
-   | `Esc` | 退出，重新锁住电机 |
+   | `Esc` | 退出 |
 
-4. 先 `f` 贴桌面，再用 `wasd` 对齐桌沿和臂本体。手拖到几个不同姿态，点云都还贴在
-   桌面和臂上，就算标好了。每次微调都会写入 `wrs_agent/assets/fafu/handeye.json`。
+4. 手拖机械臂换视角，点云会跟着当前关节角更新。对齐后矩阵写入
+   `wrs_agent/assets/fafu/handeye_eye_in_hand.json`。
+   这是法兰→相机。FAFU 节点读取的仍是 `handeye.json`（link6→相机）。
 
 ### 4.2 什么时候需要重新标定
 
@@ -234,7 +229,7 @@ rgb = [0.85, 0.85, 0.80]
 - 现有尺寸取自 `wrs_agent/assets/kitchen/collision.toml` 的 STL 包围盒；
   **真实物体不同就用尺子量了改**。
 - 加新类别：复制一段改 key、prompt、尺寸，重启 `fafu/02`（词表）和 `fafu/03`。
-- `[table]` 是桌面碰撞盒的尺寸；桌面高度由点云自动估计（找不到时用 `real.toml` 的 `table.z`）。
+- `[table]` 只给观察前的桌面大小和板厚。每次观察都从点云找最大的近水平平面，桌面碰撞盒的高度和前后左右都按它量；这一帧没找到就沿用上一次的。
 
 ## 8. real.toml 常改的参数
 
@@ -271,7 +266,7 @@ F:\Python312\python.exe -X utf8 -m examples.grasping.07_live_grasps
 - `R` 松开电机时机械臂会因重力下坠，**先托住**。
 - 规划失败**不会**松开电机；只有 Ctrl+C / 急停会停。
 - 读回关节与规划不一致时节点报 `joint_readback_off_target`，准入关闭，需要人工确认后重启节点。
-- 夹爪最大开口 `open_m = 0.055`；GraspNet 节点的 `MAX_WIDTH_M = 0.05` 会过滤更宽的候选。
+- 夹爪最大内开口 `open_m = 0.085`；GraspNet 节点的 `MAX_WIDTH_M = 0.085` 会过滤更宽的候选。
 
 ## 11. 已知限制
 

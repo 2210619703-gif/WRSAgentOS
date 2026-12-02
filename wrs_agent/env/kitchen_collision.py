@@ -67,15 +67,24 @@ def load_bodies():
     return {obj: shapes[shape] for obj, shape in config["assign"].items()}
 
 
-def load_arm():
-    """Link name -> (local center, half extents), slightly inset."""
+def _arm_config():
     with (ASSETS / "fafu" / "collision.toml").open("rb") as source:
-        config = tomllib.load(source)
+        return tomllib.load(source)["links"]
+
+
+def load_arm():
+    """Box name -> (local center, half extents), slightly inset."""
     boxes = {}
-    for name, spec in config["links"].items():
+    for name, spec in _arm_config().items():
         size = np.maximum(np.asarray(spec["size"], dtype=float) - 2 * SHRINK, 0.01)
         boxes[name] = (np.asarray(spec["center"], dtype=float), size / 2)
     return boxes
+
+
+def load_arm_links():
+    """Box name -> (link it rides on, whether its width follows the jaw)."""
+    return {name: (spec.get("link", name), bool(spec.get("jaw", False)))
+            for name, spec in _arm_config().items()}
 
 
 def boxes_overlap(center_a, rot_a, half_a, center_b, rot_b, half_b, pad=0.001):

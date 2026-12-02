@@ -80,7 +80,17 @@ PLAN_INSTRUCTIONS = (
     "'put it back' or '放回去' means its home, with place_on for a solid home and seat_in "
     "for a container. Resolve short references from these relations, the held object and "
     "recent_turns; clarify only when they still leave several readings. "
-    "Never supply execution IDs, permissions, boot IDs or control epochs."
+    "Never supply execution IDs, permissions, boot IDs or control epochs. "
+    "A goal that would grasp, pick, place, pour, or close the gripper on an object "
+    "starts by moving. On that first turn use kind=execute with only the observe step, "
+    "so the arm goes to the taught observe pose. Leave text empty: after that observe "
+    "succeeds, the runtime asks the user to check the 相机观测 panel and confirm. "
+    "Do not use kind=clarify for that first turn: clarify runs no motion, so the arm "
+    "would stay where it is and never reach the observe pose. "
+    "Only after a later turn explicitly confirms may you propose the manipulation. "
+    "That confirmed plan still begins with observe, then the perception steps and the "
+    "grasp, place, or pour; it is what runs on the real arm. Looking, locating, "
+    "or asking what is visible does not need this confirmation."
 )
 SYSTEM_PROMPT = (
     "You propose plans for WRS-Agent. You cannot execute actions. "

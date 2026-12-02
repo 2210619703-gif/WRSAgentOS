@@ -1,4 +1,4 @@
-"""Recognized objects in the world frame. Positions come from depth; sizes from the class.
+"""Recognized objects in the world frame. Position and size come from the detection's depth.
 
 The detector names a class and a pixel box; the camera points inside the box, moved
 through the hand-eye matrix, give where it is. Height comes from the highest visible
@@ -17,7 +17,14 @@ TABLE_BAND = 0.008
 # A body whose lowest point is this close to the table is set down on it.
 TABLE_SNAP = 0.02
 MIN_POINTS = 30
-TOP_BAND = 0.015
+# A detection whose depth spans less than this share of its class's width is dropped.
+MIN_EXTENT = 0.3
+# Points this close to a fitted plane lie on it.
+PLANE_BAND = 0.006
+# |normal z| of a table plane; cos 15°, since the hand-eye residual tilts the view.
+PLANE_LEVEL = 0.966
+# Share of the sampled cloud the table plane must hold.
+TABLE_SHARE = 0.2
 
 
 @dataclass
@@ -27,19 +34,38 @@ class Seen:
     rotmat: np.ndarray
     score: float
     center_x: float  # Image x of the box center; locate_object's leftmost/rightmost order.
+    size: np.ndarray
     name: str = ""
 
 
-def table_height(points_world, default, *, band=0.10):
-    """The densest height near ``default``; the table is the largest flat area in view."""
-    z = points_world[:, 2]
-    z = z[np.abs(z - default) <= band]
-    if len(z) < 500:
-        return float(default)
-    hist, edges = np.histogram(z, bins=80)
-    peak = int(np.argmax(hist))
-    near = z[(z >= edges[peak]) & (z <= edges[peak + 1])]
-    return float(np.median(near))
+def table_plane(points_world, rng=None):
+    """Height and seen (low, high) xy corners of the largest near-level plane, or None.
+
+    The table is the largest flat area in view. A plane that holds less than
+    TABLE_SHARE of the points is more likely a box top or a wall than the table.
+    """
+    points_world = np.asarray(points_world, dtype=float)
+    if len(points_world) < 500:
+        return None
+    rng = np.random.default_rng(0) if rng is None else rng
+    pts = points_world[rng.choice(len(points_world), min(20000, len(points_world)), replace=False)]
+    best, count = None, 0
+    for _ in range(300):
+        a, b, c = pts[rng.choice(len(pts), 3, replace=False)]
+        normal = np.cross(b - a, c - a)
+        length = float(np.linalg.norm(normal))
+        if length < 1e-9 or abs(float(normal[2])) < PLANE_LEVEL * length:
+            continue
+        inliers = np.abs((pts - a) @ (normal / length)) < PLANE_BAND
+        found = int(np.count_nonzero(inliers))
+        if found > count:
+            best, count = inliers, found
+    if best is None or count < TABLE_SHARE * len(pts):
+        return None
+    on = pts[best]
+    low = np.percentile(on[:, :2], 1, axis=0)
+    high = np.percentile(on[:, :2], 99, axis=0)
+    return float(np.median(on[:, 2])), low, high
 
 
 def _yaw(points_xy, size):
@@ -77,23 +103,21 @@ def locate(detections, points_cam, world_from_cam, catalog, *, table_z, min_scor
         world = world[world[:, 2] > table_z + TABLE_BAND]
         if len(world) < MIN_POINTS:
             continue
-        size = entry.size
-        top = float(np.percentile(world[:, 2], 95))
-        bottom = top - size[2]
+        # The planner box is this detection's own cloud, not the class's fixed size.
+        # One depth view is a shell; a centimetre of padding keeps that shell inside.
+        low, high = np.percentile(world, 5, axis=0), np.percentile(world, 95, axis=0)
+        # Depth that spans a speck is a stray reflection, not the object; as an obstacle
+        # it would block paths that are clear.
+        if max(high[0] - low[0], high[1] - low[1]) < MIN_EXTENT * min(entry.size[:2]):
+            continue
+        low, high = low - 0.01, high + 0.01
+        bottom = float(low[2])
         if bottom < table_z + TABLE_SNAP:
             bottom = table_z
-        # A tilted camera sees the near side too; the rim or top face is seen all round,
-        # so its extent, from the whole box, centers the object.
-        full = points_cam[int(max(0, y1)):int(min(height, y2)) + 1,
-                          int(max(0, x1)):int(min(width, x2)) + 1].reshape(-1, 3)
-        full = transform(world_from_cam, full[np.isfinite(full).all(axis=1) & (full[:, 2] > 0)])
-        band = full[np.abs(full[:, 2] - (top - TOP_BAND / 2)) <= TOP_BAND / 2 + 0.005, :2]
-        if len(band) < MIN_POINTS:
-            band = world[:, :2]
-        xy = (np.percentile(band, 2, axis=0) + np.percentile(band, 98, axis=0)) / 2
-        pos = np.array([xy[0], xy[1], bottom + size[2] / 2])
+        size = np.maximum([high[0] - low[0], high[1] - low[1], high[2] - bottom], 0.02)
+        pos = np.array([(low[0] + high[0]) / 2, (low[1] + high[1]) / 2, bottom + size[2] / 2])
         found.append(Seen(key=entry.key, pos=pos, rotmat=_yaw(world[:, :2], size),
-                          score=float(item.score), center_x=(x1 + x2) / 2))
+                          score=float(item.score), center_x=(x1 + x2) / 2, size=size))
     return found
 
 
@@ -160,16 +184,17 @@ def object_data(item, entry, hint, observed_at_ns):
     return ObjectData(
         source="perception", label=f"{entry.name}（{locate}）"[:80],
         pos=[float(v) for v in item.pos], rotmat=item.rotmat.tolist(),
-        geometry={"kind": "box", "xyz_lengths": list(entry.size)},
+        geometry={"kind": "box", "xyz_lengths": [float(v) for v in item.size]},
         rgb=list(entry.rgb), alpha=0.6, observed_at_ns=observed_at_ns,
     )
 
 
-def table_data(catalog, table_z, center_xy):
-    size = catalog.table_size
+def table_data(catalog, table_z, center_xy, size=None):
+    size = catalog.table_size if size is None else size
     return ObjectData(
         source="perception", label="桌面",
         pos=[float(center_xy[0]), float(center_xy[1]), table_z - size[2] / 2],
-        rotmat=np.eye(3).tolist(), geometry={"kind": "box", "xyz_lengths": list(size)},
+        rotmat=np.eye(3).tolist(),
+        geometry={"kind": "box", "xyz_lengths": [float(v) for v in size]},
         rgb=list(catalog.table_rgb), alpha=0.25,
     )

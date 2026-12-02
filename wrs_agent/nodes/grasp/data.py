@@ -67,6 +67,16 @@ class LatestGrasps(Boundary):
     age_s: float = Field(ge=0)
 
 
+class GraspPreview(Boundary):
+    """Viewer frame. A note means the poses are visible only and must not be executed."""
+
+    candidate_set_id: Name
+    task_id: Name
+    observation_id: Name
+    age_s: float = Field(ge=0)
+    note: str = ""
+
+
 def pack_grasps(data, age_s):
     header = data.info.model_dump_json().encode()
     return b"".join((struct.pack("<I", len(header)), header, pack_segment(data.segment, age_s)))
@@ -89,6 +99,16 @@ async def read_grasps(transport, candidate_set_id, task_id):
     began = time.monotonic()
     query = ArtifactRequest(artifact_id=candidate_set_id, task_id=task_id)
     packet = await transport.request_bytes("request/grasp/data", query.model_dump())
+    data, age = unpack_grasps(packet)
+    if data.info.candidate_set_id != candidate_set_id or data.info.owner.task_id != task_id:
+        raise ValueError("unexpected_grasp_reply")
+    return data, age + time.monotonic() - began
+
+
+async def read_preview(transport, candidate_set_id, task_id):
+    began = time.monotonic()
+    query = ArtifactRequest(artifact_id=candidate_set_id, task_id=task_id)
+    packet = await transport.request_bytes("request/grasp/preview_data", query.model_dump())
     data, age = unpack_grasps(packet)
     if data.info.candidate_set_id != candidate_set_id or data.info.owner.task_id != task_id:
         raise ValueError("unexpected_grasp_reply")

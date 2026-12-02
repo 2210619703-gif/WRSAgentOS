@@ -13,7 +13,9 @@ from itertools import islice
 
 import numpy as np
 
-from wrs_agent.env.kitchen_collision import boxes_overlap, load_arm, load_bodies, point_in_cavity
+from wrs_agent.env.kitchen_collision import (
+    boxes_overlap, load_arm, load_arm_links, load_bodies, point_in_cavity,
+)
 from wrs_agent.executor import SkillFailure
 from wrs_agent.schemas import ObjectData
 from wrs_agent.skills.robot import SKILLS
@@ -165,10 +167,16 @@ class _Collision:
         bodies = getattr(model, "bodies", None)
         self.bodies = load_bodies() if bodies is None else bodies
         self.arm = load_arm()
-        self.links = {link.name: link for link in model.robot.runtime_lnks}
-        missing = [name for name in self.arm if name not in self.links]
+        runtime = {link.name: link for link in model.robot.runtime_lnks}
+        attached = load_arm_links()
+        missing = [link for link, _ in attached.values() if link not in runtime]
         if missing:
             raise SkillFailure(f"arm_link_missing:{','.join(missing)}")
+        # Box name -> the link it rides on; link6 carries several boxes.
+        self.links = {name: runtime[link] for name, (link, _) in attached.items()}
+        # Open half width of each box that narrows as the jaw closes.
+        self.jaw_open = {name: float(self.arm[name][1][1])
+                         for name, (_, jaw) in attached.items() if jaw}
         self.arm_names = set(self.arm)
         self.rest_pairs = self._pairs({})
 
@@ -288,6 +296,9 @@ def jaw_mesh(open_geom, mid, closed, amount, gap):
 
 class KitchenMotion:
     """Owned by the caller thread. Each plan restores the arm it searched with."""
+
+    # Metres to back off along the jaw axis before a pick; None keeps the handle patterns.
+    approach_along_jaw = None
 
     def __init__(self, model):
         self.model = model
@@ -498,10 +509,12 @@ class KitchenMotion:
         self._jaw_visual.geom = jaw_mesh(
             self._jaw_open, self._jaw_mid, self._jaw_closed, self.jaw, self.jaw_gap,
         )
-        _center, half = self.collision.arm["link6"]
-        half = np.array(half, dtype=float, copy=True)
-        half[1] = 0.075 * (1.0 - self.jaw) + 0.041 * self.jaw
-        self.collision.arm["link6"] = (_center, half)
+        # Each finger moves 0.034 m inward from open to closed.
+        for name, open_half in self.collision.jaw_open.items():
+            center, half = self.collision.arm[name]
+            half = np.array(half, dtype=float, copy=True)
+            half[1] = open_half - 0.034 * self.jaw
+            self.collision.arm[name] = (center, half)
 
     def _overlaps(self, left, right, poses, pad=0.006):
         """True when the solid boxes of two objects occupy the same space."""
@@ -973,7 +986,10 @@ class KitchenMotion:
         ``quick`` only looks for a shorter way than an approach that already works.
         """
         seed = self._qs()
-        free = self._transit_check(touch={touch, *self._children(touch)})
+        # Along the jaw the object is met only on the final straight entry; on the way
+        # to the entry point it is solid, or the swing there knocks it aside.
+        free = self._transit_check(
+            touch=() if self.approach_along_jaw is not None else {touch, *self._children(touch)})
         down = float(np.asarray(rot, dtype=float)[2, 0]) < -0.9
         pinch_up = abs(float(np.asarray(rot, dtype=float)[2, 1])) > 0.7
         tol = 0.08 if down else (0.15 if pinch_up else 0.25)
@@ -1193,7 +1209,12 @@ class KitchenMotion:
             # Jaws close straight down onto a bowl handle. A skimmer is a side grasp.
             pinch_up = abs(float(tool_rot[2, 1])) > 0.7
             vertical = float(tool_x[2]) < -0.7
-            if pinch_up or vertical:
+            if self.approach_along_jaw is not None:
+                # In along the jaw's own axis from behind the object, as the grasp
+                # was predicted; dropping from above would push the object first.
+                pre = contact - tool_x * self.approach_along_jaw
+                points = [pre, contact]
+            elif pinch_up or vertical:
                 # Straight down onto the handle. The jaw closes over the last centimetres.
                 pre = contact + np.array([0.0, 0.0, 0.08 if pinch_up else 0.06])
                 points = [pre, contact]
@@ -1216,13 +1237,18 @@ class KitchenMotion:
             # that is clear, around what is in the way when not. The fixed patterns
             # stay as the fallback.
             seed = self._qs()
-            try:
-                fixed = self._move_aimed(
-                    points, tool_rot, "pick_unreachable_or_colliding", name,
-                    close_at=contact,
-                )
-            except SkillFailure:
-                fixed = None
+            fixed = None
+            # The fixed waypoints let the hand meet the object the whole way. Entering
+            # along the jaw needs the object solid until the entry point, which only
+            # the searched approach checks.
+            if self.approach_along_jaw is None:
+                try:
+                    fixed = self._move_aimed(
+                        points, tool_rot, "pick_unreachable_or_colliding", name,
+                        close_at=contact,
+                    )
+                except SkillFailure:
+                    fixed = None
             self.model.apply(seed)
             self._set_jaw(0.0)
             searched = self._approach(

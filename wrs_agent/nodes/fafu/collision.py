@@ -1,4 +1,4 @@
-"""Planner obstacles for recognized objects: class sizes from classes.toml, poses from vision.
+"""Planner obstacles for recognized objects. Extent comes from the detection; the class supplies kind and vessel thickness.
 
 Not joint limits and not a viewer. Each body uses the same layout as the mesh kitchen,
 so an open vessel is a floor and four walls with an empty cavity above the floor.
@@ -31,9 +31,15 @@ class ObjectClass:
     def vessel(self):
         return self.kind == "vessel"
 
-    def body(self):
+    def body(self, size=None):
         """(local parts, cavity or None, liquid) with the origin at the box center."""
-        spec = {"kind": self.kind, "center": [0.0, 0.0, 0.0], "size": list(self.size)}
+        size = np.maximum(np.asarray(self.size if size is None else size, dtype=float), 0.02)
+        if self.vessel:
+            size = np.array(size, dtype=float, copy=True)
+            size[0] = max(size[0], 2 * self.wall + 0.01)
+            size[1] = max(size[1], 2 * self.wall + 0.01)
+            size[2] = max(size[2], self.floor + 0.01)
+        spec = {"kind": self.kind, "center": [0.0, 0.0, 0.0], "size": [float(v) for v in size]}
         if self.vessel:
             spec.update(wall=self.wall, floor=self.floor)
         parts, cavity = _shape(spec)
@@ -56,8 +62,9 @@ class Catalog:
                 return entry
         return None
 
-    def table_body(self):
-        return ((np.zeros(3), np.asarray(self.table_size, dtype=float)),), None, False
+    def table_body(self, size=None):
+        size = self.table_size if size is None else size
+        return ((np.zeros(3), np.asarray(size, dtype=float)),), None, False
 
 
 def load_catalog(path=CLASSES):
@@ -86,9 +93,13 @@ def load_catalog(path=CLASSES):
                    table_rgb=tuple(float(v) for v in table.get("rgb", (0.75, 0.72, 0.65))))
 
 
-def bodies(catalog, objects):
-    """Collision bodies by object name for the planner. ``objects`` maps name -> class key."""
+def bodies(catalog, objects, sizes=None):
+    """Collision bodies by object name. ``sizes`` is the detected extent, by object name."""
     found = {}
     for name, key in objects.items():
-        found[name] = catalog.table_body() if key == "table" else catalog.classes[key].body()
+        size = None if sizes is None else sizes.get(name)
+        if key == "table":
+            found[name] = catalog.table_body(size)
+        else:
+            found[name] = catalog.classes[key].body(size)
     return found

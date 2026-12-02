@@ -30,7 +30,7 @@ if __name__ == "__main__":
         initial = system.snapshot(node="wrs")
         if initial.data.robot.kinematics is None or not initial.data.robot.kinematics.valid:
             raise RuntimeError("WRS 节点没有有效的关节状态。")
-        if initial.data.facts.get("robot_model") != "fafu_baseV1":
+        if initial.data.facts.get("robot_model") != "fafu_robot_V2":
             raise RuntimeError("该观察器要求 FAFU 节点，请检查部署配置。")
         model.robot.set_pos_rotmat(pos=[initial.data.facts["robot_base_" + axis] for axis in "xyz"])
         model.sync(initial.data.robot.kinematics.qs)

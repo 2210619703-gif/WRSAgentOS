@@ -1,5 +1,6 @@
 """Planner input, decisions and model-backed implementation."""
 
+import json
 import time
 from dataclasses import dataclass
 from typing import Literal, Protocol
@@ -57,6 +58,37 @@ class PlanTiming:
     model: ModelTiming | None
 
 
+def _bind_dependencies(text: str) -> str:
+    """A model step that reads another step's output waits for it.
+
+    Models often write the inputs binding and leave depends_on out. Only model replies
+    are completed this way; a plan submitted directly must still declare both.
+    """
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text
+    plan = data.get("plan") if isinstance(data, dict) else None
+    steps = plan.get("steps") if isinstance(plan, dict) else None
+    if not isinstance(steps, list):
+        return text
+    changed = False
+    for step in steps:
+        inputs = step.get("inputs") if isinstance(step, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        depends = step.get("depends_on", [])
+        if not isinstance(depends, list):
+            continue
+        for ref in inputs.values():
+            source = ref.get("step_id") if isinstance(ref, dict) else None
+            if isinstance(source, str) and source not in depends:
+                depends = [*depends, source]
+                changed = True
+        step["depends_on"] = depends
+    return json.dumps(data, ensure_ascii=False) if changed else text
+
+
 class ModelPlanner:
     def __init__(self, client: ModelClient):
         self.client = client
@@ -79,7 +111,7 @@ class ModelPlanner:
         if reply.finish != "complete":
             raise ValueError("incomplete_model_reply")
         replied = time.perf_counter()
-        decision = PlanDecision.model_validate_json(reply.text)
+        decision = PlanDecision.model_validate_json(_bind_dependencies(reply.text))
         done = time.perf_counter()
         self.last_timing = PlanTiming(done - started, done - replied, reply.timing)
         self.last_usage = reply.usage

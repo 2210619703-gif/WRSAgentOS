@@ -294,7 +294,7 @@ def run(config, *, seed_json=None):
             matrix = np.eye(4)
             print("[calib] 没有有效标定，从单位阵开始推")
 
-    camera = RealSenseCamera(width=848, height=480, fps=15)
+    camera = RealSenseCamera(width=848, height=480, fps=30)
     try:
         camera.open()
         camera.read()

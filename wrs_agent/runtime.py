@@ -31,6 +31,69 @@ from wrs_agent.schemas import (
 from wrs_agent.skills import lookup_skills, require_contract, resolve_routes, skill_specs
 
 
+def _grasp_goal(goal):
+    text = goal.casefold()
+    return any(word in text for word in ("抓", "拿", "夹", "pick", "grasp"))
+
+
+def _grasp_confirm_after_observe(goal, plan):
+    """A grasp request that only reached the observe pose still needs a yes before the grasp."""
+    if not plan.steps or any(step.skill != "observe" for step in plan.steps):
+        return None
+    if not _grasp_goal(goal):
+        return None
+    return "已到达观察位。请查看相机观测，确认画面和抓取姿态。回复确认后我再执行抓取。"
+
+
+def _observe_first(goal, plan):
+    """Before the user's yes, a grasp plan only goes as far as the observe pose."""
+    if not _grasp_goal(goal) or all(step.skill != "pick" for step in plan.steps):
+        return plan
+    return Plan(steps=[Step(step_id="observe", skill="observe", version=None)])
+
+
+_YES = {
+    "是", "是的", "好", "好的", "可以", "行", "对", "嗯", "执行", "继续", "开始", "抓吧",
+    "去吧", "没问题", "yes", "ok", "okay", "confirm",
+}
+
+
+def _plain(text):
+    return "".join(ch for ch in text.casefold() if ch.isalnum())
+
+
+def _refuses(text):
+    """A refusal never releases the grasp, whatever the model reads into it."""
+    text = _plain(text)
+    return any(word in text for word in (
+        "不", "否", "别", "取消", "算了", "停", "等等", "等一下", "no", "cancel", "stop",
+    ))
+
+
+def _confirms(text):
+    """An unmistakable yes; the model reads every other reply."""
+    text = _plain(text)
+    if _refuses(text) or any(word in text for word in ("什么", "吗")):
+        return False
+    return text in _YES or "确认" in text or "确定" in text
+
+
+def _confirmed_goal(goal):
+    return (
+        f"{goal}。用户已在观察位确认画面，现在执行这次抓取：在一个计划里依次 observe、"
+        "locate_object、segment_region、infer_grasps、pick，不要再只做 observe，也不要再询问。"
+    )
+
+
+def _awaiting_goal(goal, reply):
+    return (
+        f"机械臂已在观察位，正在等用户确认这次抓取：{goal}。用户回复：「{reply}」。"
+        "回复表示同意时，无论怎么说，都在一个计划里依次 observe、locate_object、"
+        "segment_region、infer_grasps、pick 执行这次抓取；回复是提问就回答；"
+        "回复是另一条指令就按那条指令规划，不要执行这次抓取。"
+    )
+
+
 @dataclass(frozen=True)
 class TaskExecution:
     """One execution definition; JSON also freezes nested arguments and dependencies."""
@@ -112,6 +175,8 @@ class Runtime:
         self.recovered_task = None
         self.action_history = deque(maxlen=128)
         self.turns = deque(maxlen=6)
+        # The grasp goal waiting at the observe pose for the user's yes.
+        self.pending_grasp = None
 
     @property
     def task_id(self):
@@ -317,9 +382,20 @@ class Runtime:
         self.planning.state = GoalState.WAITING
         result = {"accepted": True, "request_id": request.request_id, "revision": 0}
         self.requests[request.request_id] = (data, result)
-        self.planning.worker = self._spawn(
-            self._plan(request.goal, request.request_id, was_running)
-        )
+        pending, self.pending_grasp = self.pending_grasp, None
+        said = request.goal
+        if pending is None or _refuses(said):
+            planned, awaiting = said, None
+        elif _confirms(said):
+            planned, awaiting = _confirmed_goal(pending), pending
+        elif _grasp_goal(said):
+            # A new grasp in the reply is asked about again at the observe pose.
+            planned, awaiting = said, None
+        else:
+            planned, awaiting = _awaiting_goal(pending, said), pending
+        self.planning.worker = self._spawn(self._plan(
+            planned, request.request_id, was_running, awaiting=awaiting, said=said,
+        ))
         return result
 
     async def _state(self, node, *, control=False):
@@ -403,7 +479,9 @@ class Runtime:
                 return False
         return self._planning_current(request_id)
 
-    async def _plan(self, goal, request_id, was_running):
+    async def _plan(self, goal, request_id, was_running, *, awaiting=None, said=None):
+        """``awaiting`` is the grasp goal asked about at the observe pose; the model's plan
+        for this reply decides whether the user agreed."""
         worlds, clients = {}, {}
         decision = task = None
         started = time.perf_counter()
@@ -454,11 +532,13 @@ class Runtime:
                 self.goals[request_id]["reason"] = decision.text
                 if self.task is None:
                     self.execution.reason = decision.text
+                self.pending_grasp = awaiting  # An answered question still waits for the yes.
                 return
             if was_running:
                 self.planning.state = GoalState.REQUIRES_CONFIRMATION
                 return
-            validated = validate_plan(decision.plan, features, routes)
+            proposed = decision.plan if awaiting else _observe_first(goal, decision.plan)
+            validated = validate_plan(proposed, features, routes)
             task = self._task_from(validated, features, routes, ambiguous, clients=clients)
             validated = task.plan()
             self._remember_task(task)
@@ -469,6 +549,15 @@ class Runtime:
             if self.task is task and not self.closed:
                 if self.execution.state == TaskState.SUCCEEDED:
                     self.cache.remember(goal, validated, worlds, features, routes)
+                    question = _grasp_confirm_after_observe(awaiting or goal, validated)
+                    if question:
+                        self.pending_grasp = awaiting or goal
+                        # _activate clears planning.request_id, so the board cannot
+                        # find this goal's reason. Put the question on the task too.
+                        self.goals[request_id]["reason"] = question
+                        self.execution.reason = question
+                        self.planning.request_id = request_id
+                        self.planning.state = GoalState.CLARIFY
                 else:
                     self.cache.invalidate(goal, self.execution.reason or self.execution.state)
         except asyncio.CancelledError:
@@ -509,7 +598,7 @@ class Runtime:
                         else "planning_obsolete"
                     ),
                 )
-            self._remember_turn(goal, record, decision, task)
+            self._remember_turn(said or goal, record, decision, task)
 
     def _remember_turn(self, goal, record, decision, task):
         """One line of dialogue memory for the next goal; no IDs or authority."""
@@ -523,6 +612,8 @@ class Runtime:
             ]
             if self.execution.reason:
                 turn["reason"] = self.execution.reason[:240]
+            if self.planning.state == GoalState.CLARIFY and record.get("reason"):
+                turn["reply"] = str(record["reason"])[:400]
         elif decision is not None and decision.text:
             turn["reply"] = decision.text[:400]
         elif record.get("reason"):
@@ -928,6 +1019,7 @@ class Runtime:
         if self.closed:
             raise AgentError("runtime_closed", stage="control")
         self._control_serial += 1
+        self.pending_grasp = None
         self._stale_planning()
         self.planning.request_id = None
         if self.planning.state == GoalState.WAITING:

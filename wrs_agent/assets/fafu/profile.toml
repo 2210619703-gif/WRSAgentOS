@@ -1,4 +1,4 @@
-model = "fafu_baseV1"
+model = "fafu_robot_V2"
 base_pos = [-0.125, 0.0, 0.0]
 
 [poses]

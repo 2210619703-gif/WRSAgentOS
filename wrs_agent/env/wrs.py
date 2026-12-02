@@ -271,7 +271,7 @@ async def open_model(scene=None, *, model_factory=None):
         state.scene_path = Path(scene) if scene is not None else None
         state.scene_config = configured_objects
         if getattr(model, "profile", None) == "fafu":
-            state.facts.update(robot_model="fafu_baseV1", calibration="fafu-baseV1-tool-link-v1",
+            state.facts.update(robot_model="fafu_robot_V2", calibration="fafu-V2-tool-link",
                                robot_base_x=model.base_pos[0], robot_base_y=model.base_pos[1],
                                robot_base_z=model.base_pos[2], physics_enabled=False)
     except BaseException:
@@ -403,7 +403,7 @@ def probe_virtual():
     }
 
 
-async def serve_viewer_hub(port, *, layout_scene=None):
+async def serve_viewer_hub(port, *, layout_scene=None, http_handler=None):
     # Keep all WRS imports in this adapter; no detached server survives the viewer.
     load_wrs()
     if layout_scene is not None:
@@ -413,4 +413,5 @@ async def serve_viewer_hub(port, *, layout_scene=None):
         return
     from wrs.viewer.server import serve
 
-    await serve(host="127.0.0.1", port=port, idle_timeout=0, auto_open=False)
+    await serve(host="127.0.0.1", port=port, idle_timeout=0, auto_open=False,
+                http_handler=http_handler)

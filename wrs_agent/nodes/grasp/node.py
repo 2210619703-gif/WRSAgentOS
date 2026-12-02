@@ -11,7 +11,7 @@ from pydantic import Field
 
 from wrs_agent.errors import AgentError, error_info, known_error_info
 from wrs_agent.executor import ActionExecutor, SkillFailure
-from wrs_agent.nodes.grasp.data import GraspData, GraspSet, LatestGrasps, pack_grasps
+from wrs_agent.nodes.grasp.data import GraspData, GraspPreview, GraspSet, LatestGrasps, pack_grasps
 from wrs_agent.nodes.node import Node
 from wrs_agent.nodes.segmentation.data import SegmentInfo, read_segment
 from wrs_agent.nodes.vision.artifacts import ArtifactCache, ArtifactRequest, artifact_owner
@@ -25,7 +25,8 @@ class GraspNetOptions(Boundary):
     source: Path = Field(strict=False)
     source_revision: str = Field(pattern=r"^[a-f0-9]{40}$")
     segmentation: Name = "sam3"
-    max_width_m: float = Field(default=0.05, gt=0, le=0.1)
+    max_width_m: float = Field(default=0.085, gt=0, le=0.1)
+    limit_width: bool = True
 
 
 @dataclass
@@ -48,6 +49,7 @@ class GraspNetNode(Node):
         return GraspNetPredictor(
             self.options.weights, self.options.weights_sha256, source=self.options.source,
             source_revision=self.options.source_revision, max_width_m=self.options.max_width_m,
+            limit_width=self.options.limit_width,
         )
 
     async def setup(self):
@@ -58,6 +60,7 @@ class GraspNetNode(Node):
         self.cache = ArtifactCache(capacity=1)
         self.on_close(self.cache.clear)
         self.latest_request = None
+        self.display = None
         self.actions(ActionExecutor(
             self.journal, state=GraspState(), skills=(INFER_GRASPS.bind(self.infer),),
             backend="graspnet", features_extra={"robot_controls": False, "controller_flush": False,
@@ -66,6 +69,8 @@ class GraspNetNode(Node):
         ))
         self.transport.register_handler("request/grasp/data", self.read, binary=True)
         self.transport.register_handler("request/grasp/latest", self.latest)
+        self.transport.register_handler("request/grasp/preview", self.preview)
+        self.transport.register_handler("request/grasp/preview_data", self.preview_data, binary=True)
         self.discover()
         self.spawn(self._expire())
 
@@ -85,8 +90,18 @@ class GraspNetNode(Node):
         if SegmentInfo.model_validate(reply["segment"]) != segment:
             raise AgentError("segment_changed")
 
+    def _grasp_data(self, candidates, segment, owner):
+        return GraspData(GraspSet(
+            candidate_set_id=new_id(), owner=owner, segment=segment.info,
+            model=self.predictor.name, weights_sha256=self.predictor.sha256,
+            source_revision=self.predictor.revision, candidates=candidates,
+        ), segment)
+
     async def infer(self, state, args, stop, progress):
+        from wrs_agent.nodes.grasp.graspnet import InferenceResult
+
         self.latest_request = None  # A new attempt must not display an older task's proposals.
+        self.display = None
         self.cache.clear()  # Release the previous retained RGB/depth/cloud/mask before inference.
         owner = artifact_owner(self.executor)
         try:
@@ -98,17 +113,29 @@ class GraspNetNode(Node):
                 raise SkillFailure("observation_stale")
             if stop.is_set():
                 return False
-            candidates = await self.loop.run_in_executor(
+            outcome = await self.loop.run_in_executor(
                 self.worker, partial(self.predictor.infer, segment.arrays["points"], segment.mask),
             )
+            if not isinstance(outcome, InferenceResult):
+                raise SkillFailure("invalid_graspnet_output")
             if stop.is_set():
                 return False
             await self._check_segment(segment.info)
-            data = GraspData(GraspSet(
-                candidate_set_id=new_id(), owner=owner, segment=segment.info,
-                model=self.predictor.name, weights_sha256=self.predictor.sha256,
-                source_revision=self.predictor.revision, candidates=candidates,
-            ), segment)
+            note = {
+                "no_grasp_within_gripper_width": (
+                    f"开口超过 {self.options.max_width_m * 1000:.0f} mm，只显示，不会执行"
+                ),
+                "grasp_roi_rejected_as_background": "不在目标区域内，只显示，不会执行",
+            }.get(outcome.error, "")
+            if outcome.preview:
+                self.display = (self._grasp_data(outcome.preview, segment, owner),
+                                time.monotonic(), note)
+            if outcome.error:
+                failure = error_info(outcome.error)
+                if outcome.message:
+                    failure = failure.model_copy(update={"message": outcome.message})
+                raise AgentError(failure)
+            data = self.display[0]
             size = segment.nbytes + len(data.info.model_dump_json().encode())
             self.cache.put(data.info.candidate_set_id, owner, data, nbytes=size,
                            observed_at=observed_at)
@@ -135,7 +162,37 @@ class GraspNetNode(Node):
                                              task_id=owner.task_id)
         return GraspsOutput(candidate_set_id=data.info.candidate_set_id,
                             observation_id=segment.info.observation.observation_id,
-                            count=len(candidates))
+                            count=len(data.info.candidates))
+
+    async def preview(self, payload):
+        Empty.model_validate(payload)
+        shown = self.display
+        if shown is None:
+            raise AgentError("grasp_not_available")
+        data, saved, note = shown
+        age = time.monotonic() - saved
+        if age > self.cache.ttl:
+            self.display = None
+            raise AgentError("artifact_expired")
+        return GraspPreview(candidate_set_id=data.info.candidate_set_id,
+                            task_id=data.info.owner.task_id,
+                            observation_id=data.info.segment.observation.observation_id,
+                            age_s=age, note=note).model_dump()
+
+    async def preview_data(self, payload):
+        request = ArtifactRequest.model_validate(payload)
+        shown = self.display
+        if shown is None:
+            raise AgentError("grasp_not_available")
+        data, saved, _ = shown
+        if (data.info.candidate_set_id != request.artifact_id
+                or data.info.owner.task_id != request.task_id):
+            raise AgentError("artifact_task_mismatch")
+        age = time.monotonic() - saved
+        if age > self.cache.ttl:
+            self.display = None
+            raise AgentError("artifact_expired")
+        return await asyncio.to_thread(pack_grasps, data, age)
 
     async def latest(self, payload):
         Empty.model_validate(payload)

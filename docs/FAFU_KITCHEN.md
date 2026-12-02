@@ -1,6 +1,6 @@
 # FAFU 默认厨具场景：团队交接说明
 
-默认 `System.launch(backend="wrs")` 现在加载项目内 FAFU baseV1 和厨具场景。05 启动节点、07 观察器和 15 静态预览共用同一套模型和场景配置，不再依赖桌面文件、外部 fafu_arm_sdk 目录或 13 示例。
+默认 `System.launch(backend="wrs")` 现在加载项目内 FAFU V2 机械臂和厨具场景。05 启动节点、07 观察器和 15 静态预览共用同一套模型和场景配置，不再依赖桌面文件、外部 fafu_arm_sdk 目录或 13 示例。
 
 ## 启动
 
