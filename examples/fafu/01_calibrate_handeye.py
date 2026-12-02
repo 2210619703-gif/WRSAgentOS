@@ -35,7 +35,6 @@ from wrs_agent.nodes.fafu import handeye
 ROOT = Path(__file__).resolve().parents[2]
 WRS = ROOT / "wrs-competition"
 OUT = ROOT / "wrs_agent" / "assets" / "fafu" / "handeye_eye_in_hand.json"
-SEED = Path(r"F:\_ref\wrs-competition\demo\handeye_eye_in_hand.json")
 CFG = ROOT / "fafu_arm_sdk" / "fafu_robot_python" / "robot.cfg"
 LINK6_MESH = ROOT / "wrs_agent" / "assets" / "fafu" / "meshes_v2" / "link6.STL"
 # 竞赛法兰系 = URDF link6 系绕 Y 转 +90°，所以 T_link6_cam = RY @ T_flange_cam。
@@ -395,8 +394,6 @@ def main():
     parser.add_argument("--port", default=None)
     parser.add_argument("--serial", default=None)
     parser.add_argument("--no-autosave", action="store_true")
-    parser.add_argument("--from-seed", action="store_true",
-                        help="从竞赛那台机器的标定开始，而不是节点当前的 handeye.json")
     parser.add_argument("--hold", action="store_true",
                         help="不松开电机，保持 fafu/03 退出时的姿态，在观察位原地标定")
     args = parser.parse_args()
@@ -411,17 +408,10 @@ def main():
         return 1
 
     out = Path(args.out)
-    # 初值用节点正在用的 handeye.json：自动保存只写 out，中途推乱的矩阵不会成为下次的起点。
-    # 竞赛标定是另一台机器的相机安装，只在 --from-seed 时用。
-    if args.from_seed and SEED.is_file():
-        init = load_matrix(SEED)
-        log(f"[calib] 用竞赛标定 {SEED}")
-    elif handeye.PATH.is_file():
+    # 初值只用这台节点正在用的 handeye.json。没有这份文件时从单位阵开始。
+    if handeye.PATH.is_file():
         init = np.linalg.inv(RY) @ handeye.load()
         log(f"[calib] 从节点当前标定开始 {handeye.PATH}")
-    elif SEED.is_file():
-        init = load_matrix(SEED)
-        log(f"[calib] 还没有节点标定，用竞赛标定 {SEED}")
     else:
         init = np.eye(4)
         log(f"[calib] 没有初值，从单位阵开始。保存到 {out}")
